@@ -109,14 +109,28 @@ installs somewhere else.
 
 On the desktop, nothing changes: open and close panes as usual.
 
-From anywhere else:
+From anywhere else, connect over SSH and run the picker. The easiest way is an
+alias in `~/.ssh/config` on the machine you connect from:
 
-```sh
-ssh -t host shpool-pick
+```
+Host desk-pool
+    HostName your-desktop
+    User you
+    RequestTTY yes
+    RemoteCommand ~/.local/bin/shpool-pick
 ```
 
-Use the full path (`~/.local/bin/shpool-pick`) if that directory is not on the
-`PATH` of non-interactive logins.
+Then `ssh desk-pool` opens the picker. The alias always runs the picker, so
+use the plain host name for `scp` or an ordinary shell.
+
+Without an alias:
+
+```sh
+ssh -t your-desktop '~/.local/bin/shpool-pick'
+```
+
+The full path is needed because a command given to `ssh` does not run in a
+login shell, so `~/.local/bin` is usually not on its `PATH`.
 
 | Key | Action |
 | --- | --- |
