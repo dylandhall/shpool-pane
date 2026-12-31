@@ -132,6 +132,11 @@ you to the picker. Typing filters the list.
 
 `shpool-pick --list` prints the table once, for scripts.
 
+Sessions are never nested. Run `shpool-pick` from a terminal that is not
+itself a session, such as an SSH login. Inside a session it still lists,
+previews, labels and kills, but attaching and starting a session are off, and
+`shpool-pane` refuses to start.
+
 The `OPEN` column says where a session is attached: `desktop` (a Konsole
 pane), `terminal` (a pane of another terminal, or an SSH login), `elsewhere`
 (attached by something other than `shpool-pane`), or `detached`.

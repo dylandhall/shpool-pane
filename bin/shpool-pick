@@ -16,6 +16,9 @@
 # ctrl-x kill, ctrl-t label, ctrl-o new session, ctrl-r refresh, esc quit.
 # Inside a session, shpool's detach key (ctrl-space ctrl-q) returns here.
 #
+# Run from a terminal that is itself a shpool session, it only lists, previews,
+# labels and kills: attaching or starting a session there would nest them.
+#
 # Internal:  shpool-pick --rows | --preview NAME
 
 set -u
@@ -214,11 +217,24 @@ preview() {
     esac
 }
 
+# True when this process runs on the terminal of the shpool session it was
+# started in. The variable alone is not enough: a terminal emulator launched
+# from inside a session inherits it, and its panes are not nested.
+inside_session() {
+    local name=${SHPOOL_SESSION_NAME:-} pid mine theirs
+    [ -n "$name" ] || return 1
+    pid=$(shpool list -j 2>/dev/null | jq -r --arg n "$name" '.sessions[]? | select(.name == $n) | .shell_pid')
+    [ -n "$pid" ] || return 1
+    mine=$(ps -o tty= -p $$ 2>/dev/null) theirs=$(ps -o tty= -p "$pid" 2>/dev/null)
+    mine=${mine// /} theirs=${theirs// /}
+    [ -n "$mine" ] && [ "$mine" != "?" ] && [ "$mine" = "$theirs" ]
+}
+
 confirm() { local a; read -rp "$1 [y/N] " a; [[ $a == [yY]* ]]; }
 
 pick() {
-    local out key name rc line status pid title started pids sock events help
-    local -a live=()
+    local out key name rc line status pid title started pids sock events help keys
+    local -a live=() mode=()
     for key in shpool jq fzf; do
         command -v "$key" >/dev/null || { echo "shpool-pick: $key is not installed" >&2; exit 1; }
     done
@@ -229,6 +245,14 @@ pick() {
     help=$(fzf --help 2>&1)
     if command -v curl >/dev/null && grep -q 'SOCKET_PATH' <<<"$help"; then live+=(--listen="$sock"); fi
     if grep -q -- '--id-nth' <<<"$help"; then live+=(--track --id-nth=1); fi
+    if inside_session; then
+        # No attaching from inside a session: enter and ctrl-o do nothing.
+        keys="  ${C_YELLOW}inside session $SHPOOL_SESSION_NAME: attach and new are off here${C_RESET} · ctrl-x kill · ctrl-t label · ctrl-r refresh · esc quit"
+        mode=(--expect=ctrl-x,ctrl-t --bind enter:ignore,double-click:ignore)
+    else
+        keys='  enter attach · ctrl-x kill · ctrl-t label · ctrl-o new · ctrl-r refresh · esc quit      (detach: ctrl-space ctrl-q)'
+        mode=(--expect=ctrl-x,ctrl-t,ctrl-o)
+    fi
     while :; do
         events=""
         if [[ " ${live[*]} " == *" --listen="* ]]; then
@@ -242,8 +266,8 @@ pick() {
         out=$(rows | fzf --ansi --no-sort --layout=reverse --delimiter=$'\t' --with-nth=2 \
             "${live[@]}" \
             --prompt='session> ' --info=inline-right \
-            --header="$HEADER_COLS"$'\n''  enter attach · ctrl-x kill · ctrl-t label · ctrl-o new · ctrl-r refresh · esc quit      (detach: ctrl-space ctrl-q)' \
-            --expect=ctrl-x,ctrl-t,ctrl-o \
+            --header="$HEADER_COLS"$'\n'"$keys" \
+            "${mode[@]}" \
             --bind "ctrl-r:reload($SELF --rows)+refresh-preview" \
             --preview "$SELF --preview {1}" \
             --preview-window='right,55%,border-left,<120(down,60%,border-top)')
@@ -255,7 +279,7 @@ pick() {
         name=$(sed -n 2p <<<"$out" | cut -f 1)
         case $key in
             ctrl-o)
-                "$(dirname "$SELF")/shpool-pane" ;;
+                inside_session || "$(dirname "$SELF")/shpool-pane" ;;
             ctrl-x)
                 [ -n "$name" ] || continue
                 line=$(sessions | grep -F -- "$name$US" | head -n 1)
@@ -274,9 +298,7 @@ pick() {
                 if [ -n "$line" ]; then printf '%s\n' "$line" >"$RUN/$name/label"; else rm -f "$RUN/$name/label"; fi ;;
             *)
                 [ -n "$name" ] || { [ "$rc" = 0 ] || break; continue; }
-                if [ "$name" = "${SHPOOL_SESSION_NAME:-}" ]; then
-                    echo "You are already in $name."; sleep 1; continue
-                fi
+                inside_session && continue
                 rm -f "$RUN/$name/peek"
                 shpool attach -f "$name"
                 sleep 0.5 ;;    # let the pane it was taken from attach again

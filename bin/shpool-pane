@@ -12,6 +12,7 @@
 #   pane waits and takes it back once the other side lets go.
 # - shpool's detach key (Ctrl-Space Ctrl-q) closes the pane and always keeps
 #   the session.
+# - Refuses to start inside a terminal that is already a shpool session.
 #
 # The shell is, in order: --shell, $SHPOOL_PANE_SHELL, the same variable set in
 # ~/.config/shpool-pane/config, or shpool's default (your login shell).
@@ -132,6 +133,24 @@ if ! command -v shpool >/dev/null || ! command -v jq >/dev/null; then
     plain_shell
 fi
 
+# True when this process runs on the terminal of the shpool session it was
+# started in. The variable alone is not enough: a terminal emulator launched
+# from inside a session inherits it, and its panes are not nested.
+inside_session() {
+    local name=${SHPOOL_SESSION_NAME:-} pid mine theirs
+    [ -n "$name" ] || return 1
+    pid=$(shpool list -j 2>/dev/null | jq -r --arg n "$name" '.sessions[]? | select(.name == $n) | .shell_pid')
+    [ -n "$pid" ] || return 1
+    mine=$(ps -o tty= -p $$ 2>/dev/null) theirs=$(ps -o tty= -p "$pid" 2>/dev/null)
+    mine=${mine// /} theirs=${theirs// /}
+    [ -n "$mine" ] && [ "$mine" != "?" ] && [ "$mine" = "$theirs" ]
+}
+
+if inside_session; then
+    echo "shpool-pane: this terminal is already inside shpool session $SHPOOL_SESSION_NAME; not starting a session inside it." >&2
+    exit 1
+fi
+
 # share_file NAME: path of a file shipped next to this script, or nothing.
 share_file() {
     local f
@@ -176,7 +195,15 @@ else
     esac
 fi
 
-name=${1:-pane_$(date +%d_%H_%M)_$(tr -dc 'a-z0-9' </dev/urandom | head -c 3)}
+# Three random characters, without a pipeline: a parent that ignores SIGPIPE
+# (PowerShell does) would make `tr | head` print "write error: Broken pipe".
+random_suffix() {
+    local chars=abcdefghijklmnopqrstuvwxyz0123456789 out="" i
+    for i in 1 2 3; do out+=${chars:RANDOM%36:1}; done
+    echo "$out"
+}
+
+name=${1:-pane_$(date +%d_%H_%M)_$(random_suffix)}
 child=""
 import_graphical_env
 mkdir -p "$RUN/$name"
