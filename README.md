@@ -27,6 +27,9 @@ bash and zsh. `shpool-pane` should work as the command of any terminal emulator;
 the only Konsole-specific part is the preview of sessions that are still open
 on the desktop.
 
+<img width="1593" height="1302" alt="image" src="https://github.com/user-attachments/assets/c9e2e024-ed0b-48ac-923e-e8d814b7f03c" />
+
+
 ## What it does
 
 - **One session per pane.** Open a tab or split and you get a new shpool
