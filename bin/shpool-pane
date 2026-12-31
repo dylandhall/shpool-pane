@@ -1,0 +1,234 @@
+#!/bin/bash
+# shpool-pane — run a terminal pane inside its own persistent shpool session.
+#
+#   shpool-pane [--shell COMMAND] [SESSION_NAME]
+#
+# Use it as the command of a terminal profile (written for Konsole).
+#
+# - Starts a shell in a new shpool session, or attaches to SESSION_NAME.
+# - When the window closes: an empty shell is killed with it; a shell that is
+#   running something is left running and can be picked up with shpool-pick.
+# - When another terminal takes the session over (shpool-pick over SSH), this
+#   pane waits and takes it back once the other side lets go.
+# - shpool's detach key (Ctrl-Space Ctrl-q) closes the pane and always keeps
+#   the session.
+#
+# The shell is, in order: --shell, $SHPOOL_PANE_SHELL, the same variable set in
+# ~/.config/shpool-pane/config, or shpool's default (your login shell).
+#
+# Internal:  shpool-pane --reap SESSION_NAME CLIENT_PID
+
+set -u
+
+SELF=$(readlink -f "$0")
+RUN="${XDG_RUNTIME_DIR:-/tmp}/shpool-pane"
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/shpool-pane/config"
+
+# The config file is shell syntax; the environment wins over it.
+env_shell=${SHPOOL_PANE_SHELL-} env_ignore=${SHPOOL_PANE_IGNORE_CHILDREN-}
+# shellcheck disable=SC1090
+[ -r "$CONFIG" ] && . "$CONFIG"
+[ -n "$env_shell" ] && SHPOOL_PANE_SHELL=$env_shell
+[ -n "$env_ignore" ] && SHPOOL_PANE_IGNORE_CHILDREN=$env_ignore
+
+# Child processes of an idle shell that do not count as "something is running"
+# (a regular expression matched against the process name).
+IGNORE_CHILDREN="${SHPOOL_PANE_IGNORE_CHILDREN:-^(oh-my-posh)$}"
+
+# Variables a program needs to open a window on the desktop. shpool forwards
+# them (see forward_env in ~/.config/shpool/config.toml) from the terminal that
+# creates the session; over SSH they are missing, so borrow them from the
+# graphical login's systemd user environment.
+GRAPHICAL_VARS=" DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS \
+XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP XDG_CONFIG_DIRS \
+XDG_DATA_DIRS XDG_MENU_PREFIX DESKTOP_SESSION KDE_FULL_SESSION \
+KDE_SESSION_VERSION KDE_SESSION_UID KDE_APPLICATIONS_AS_SCOPE "
+
+import_graphical_env() {
+    local missing=0 v line
+    for v in $GRAPHICAL_VARS; do [ -n "${!v:-}" ] || missing=1; done
+    [ "$missing" = 1 ] || return 0
+    while IFS= read -r line; do
+        v=${line%%=*}
+        case $GRAPHICAL_VARS in *" $v "*) ;; *) continue ;; esac
+        [ -n "${!v:-}" ] || export "$v=${line#*=}"
+    done < <(systemctl --user show-environment 2>/dev/null)
+}
+
+# session_state NAME [CLIENT_PID] -> gone | free | mine | other
+session_state() {
+    shpool list -j 2>/dev/null | jq -r --arg n "$1" --argjson me "${2:-0}" '
+        [.sessions[]? | select(.name == $n)][0] as $s
+        | if $s == null then "gone"
+          elif ($s.attachments | length) == 0 then "free"
+          elif any($s.attachments[]; .pid == $me) then "mine"
+          else "other" end' 2>/dev/null || echo gone
+}
+
+shell_pid() {
+    shpool list -j 2>/dev/null | jq -r --arg n "$1" '.sessions[]? | select(.name == $n) | .shell_pid'
+}
+
+# is_idle NAME SHELL_PID: true when the shell is at a prompt with nothing running.
+is_idle() {
+    local name=$1 pid=$2 child
+    for child in $(pgrep -P "$pid" 2>/dev/null); do
+        [[ "$(cat "/proc/$child/comm" 2>/dev/null)" =~ $IGNORE_CHILDREN ]] || return 1
+    done
+    if [ -r "$RUN/$name/state" ]; then
+        grep -qx 'state=idle' "$RUN/$name/state"
+    else
+        # No shell integration: pwsh runs cmdlets in-process, so having no
+        # children proves nothing. Keep it. Other shells: no children = idle.
+        [ "$(cat "/proc/$pid/comm" 2>/dev/null)" != pwsh ]
+    fi
+}
+
+# Runs detached after the pane's window has gone.
+reap() {
+    local name=$1 client=$2 state=gone pid i
+    for i in $(seq 40); do
+        state=$(session_state "$name" "$client")
+        case $state in
+            gone) rm -rf "${RUN:?}/$name"; return ;;
+            other) return ;;                      # taken over elsewhere: leave it
+            free) break ;;
+            mine) [ "$i" = 20 ] && kill -HUP "$client" 2>/dev/null ;;
+        esac
+        sleep 0.1
+    done
+    [ "$state" = free ] || return
+    pid=$(shell_pid "$name")
+    [ -n "$pid" ] || return
+    if is_idle "$name" "$pid"; then
+        shpool kill "$name" >/dev/null 2>&1
+        rm -rf "${RUN:?}/$name"
+    fi
+}
+
+case ${1:-} in
+    --reap)
+        reap "$2" "${3:-0}"
+        exit 0 ;;
+    -h|--help)
+        sed -n '2,/^$/s/^# \{0,1\}//p' "$0"
+        exit 0 ;;
+    --shell)
+        SHPOOL_PANE_SHELL=${2:?--shell needs a command}
+        shift 2 ;;
+esac
+
+shell_cmd=${SHPOOL_PANE_SHELL:-}
+
+plain_shell() {  # last resort when shpool cannot be used
+    # shellcheck disable=SC2086
+    exec ${shell_cmd:-${SHELL:-/bin/sh}}
+}
+
+if ! command -v shpool >/dev/null || ! command -v jq >/dev/null; then
+    echo "shpool-pane: shpool or jq is missing; starting a plain shell." >&2
+    plain_shell
+fi
+
+# PowerShell gets its shell integration loaded after the profile.
+attach_cmd=$shell_cmd
+case $(basename "${shell_cmd%% *}") in
+    pwsh|pwsh-preview)
+        for integration in \
+            "$(dirname "$SELF")/../share/shpool-pane/integration.ps1" \
+            "${XDG_DATA_HOME:-$HOME/.local/share}/shpool-pane/integration.ps1"; do
+            if [ -r "$integration" ]; then
+                attach_cmd="$shell_cmd -NoExit -File $(readlink -f "$integration")"
+                break
+            fi
+        done ;;
+esac
+
+name=${1:-pane_$(date +%d_%H_%M)_$(tr -dc 'a-z0-9' </dev/urandom | head -c 3)}
+child=""
+import_graphical_env
+mkdir -p "$RUN/$name"
+
+on_close() {
+    trap '' HUP TERM
+    [ -n "$child" ] && kill -HUP "$child" 2>/dev/null
+    rm -f "$RUN/$name/client"
+    setsid -f "$SELF" --reap "$name" "${child:-0}" </dev/null >/dev/null 2>&1
+    exit 0
+}
+trap on_close HUP TERM
+
+reset_terminal() {
+    stty sane 2>/dev/null
+    # leave alternate screen, mouse reporting and bracketed paste; show cursor
+    printf '\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[?25h\033[0m'
+}
+
+# Shown while another terminal has the session. Returns 0 to attach again,
+# 1 when the session has ended or the user closed the pane.
+wait_for_release() {
+    local key state
+    reset_terminal
+    printf '\033[2J\033[H\n  \033[1m%s\033[0m is open in another terminal.\n\n' "$name"
+    printf '  It comes back here when the other side detaches.\n'
+    printf '  \033[1mEnter\033[0m  take it back now      \033[1mq\033[0m  close this pane (the session keeps running)\n'
+    while :; do
+        if read -rsn1 -t 1 key; then
+            case $key in
+                '') return 0 ;;
+                q|Q) return 1 ;;
+            esac
+        fi
+        state=$(session_state "$name")
+        case $state in
+            gone) return 1 ;;
+            free) sleep 0.3; return 0 ;;
+        esac
+    done
+}
+
+first=1
+while :; do
+    started=$SECONDS
+    # Background + wait, so the HUP trap runs the moment the window closes.
+    if [ -n "$attach_cmd" ]; then
+        shpool attach -f -d . -c "$attach_cmd" "$name" <&0 &
+    else
+        shpool attach -f -d . "$name" <&0 &
+    fi
+    child=$!
+    mkdir -p "$RUN/$name"
+    {
+        echo "pid=$child"
+        echo "konsole_service=${KONSOLE_DBUS_SERVICE:-}"
+        echo "konsole_session=${KONSOLE_DBUS_SESSION:-}"
+    } >"$RUN/$name/client"
+    wait "$child"
+    rc=$?
+    rm -f "$RUN/$name/client"
+
+    # Why did the attach end? Give a take-over a moment to register.
+    state=gone
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        state=$(session_state "$name" "$child")
+        [ "$state" = free ] || [ "$state" = mine ] || break
+        sleep 0.1
+    done
+    child=""
+
+    case $state in
+        gone)
+            rm -rf "${RUN:?}/$name"
+            if [ "$first" = 1 ] && [ "$rc" != 0 ] && [ $((SECONDS - started)) -lt 3 ]; then
+                echo "shpool-pane: shpool attach failed (exit $rc); starting a plain shell." >&2
+                plain_shell
+            fi
+            exit 0 ;;
+        other)
+            wait_for_release || exit 0 ;;
+        *)
+            # Detached on purpose: close the pane, keep the session.
+            exit 0 ;;
+    esac
+    first=0
+done

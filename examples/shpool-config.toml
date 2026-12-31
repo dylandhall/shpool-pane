@@ -1,0 +1,20 @@
+# Add to ~/.config/shpool/config.toml
+#
+# shpool starts each shell with a near-empty environment. forward_env copies
+# the listed variables from the terminal that creates the session.
+#
+# PATH: your login PATH instead of shpool's built-in one.
+# The rest: what a program needs to open a window on the desktop, plus colour
+# and locale settings. shpool-pane fills in the desktop ones when a session is
+# created over SSH.
+forward_env = [
+    "PATH",
+    "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP",
+    "XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "XDG_MENU_PREFIX",
+    "DESKTOP_SESSION", "KDE_FULL_SESSION", "KDE_SESSION_VERSION",
+    "KDE_SESSION_UID", "KDE_APPLICATIONS_AS_SCOPE",
+    "COLORTERM", "LANGUAGE",
+    "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_MONETARY",
+    "LC_NAME", "LC_NUMERIC", "LC_PAPER", "LC_TELEPHONE", "LC_TIME",
+]

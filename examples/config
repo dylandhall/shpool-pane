@@ -1,0 +1,9 @@
+# ~/.config/shpool-pane/config — optional, shell syntax.
+
+# Shell to start in new sessions. Leave unset for shpool's default (your login
+# shell). PowerShell gets the bundled shell integration automatically.
+#SHPOOL_PANE_SHELL=pwsh
+
+# Children of an idle shell that should not keep a session alive when its
+# window closes: a regular expression matched against the process name.
+#SHPOOL_PANE_IGNORE_CHILDREN='^(oh-my-posh)$'

@@ -1,0 +1,293 @@
+#!/bin/bash
+# shpool-pick — choose a shpool session from a list with a preview, and attach to it.
+#
+#   shpool-pick              interactive picker (needs fzf)
+#   shpool-pick --list       print the session table and exit
+#
+# Each row shows what the session is running, where, and for how long. The
+# preview shows the session's screen:
+#   - open in a Konsole pane on the desktop: Konsole is asked for the pane's text;
+#   - detached: the session is attached off-screen for a moment and captured.
+#
+# Works best with sessions started by shpool-pane; other shpool sessions are
+# listed with less detail.
+#
+# Keys: enter attach (taking the session over if it is open elsewhere),
+# ctrl-x kill, ctrl-t label, ctrl-o new session, ctrl-r refresh, esc quit.
+# Inside a session, shpool's detach key (ctrl-space ctrl-q) returns here.
+#
+# Internal:  shpool-pick --rows | --preview NAME
+
+set -u
+
+SELF=$(readlink -f "$0")
+RUN="${XDG_RUNTIME_DIR:-/tmp}/shpool-pane"
+PEEK_MAX_AGE=20     # seconds a captured screen of a detached session is reused
+
+# Reach the desktop's session bus from an SSH login too (for Konsole previews).
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+
+US=$'\x1f'
+C_RESET=$'\033[0m' C_DIM=$'\033[2m' C_BOLD=$'\033[1m' C_GREEN=$'\033[32m' C_YELLOW=$'\033[33m' C_CYAN=$'\033[36m'
+
+kv() { [ -r "$1" ] && sed -n "s/^$2=//p" "$1" | head -n 1; }
+
+ago() {
+    local s=$1
+    [ "$s" -lt 0 ] && s=0
+    if   [ "$s" -lt 60 ];    then echo "${s}s"
+    elif [ "$s" -lt 3600 ];  then echo "$((s / 60))m"
+    elif [ "$s" -lt 86400 ]; then echo "$((s / 3600))h"
+    else echo "$((s / 86400))d"; fi
+}
+
+pad() {  # pad STRING WIDTH: cut to width (with …) and pad with spaces
+    local s=$1 w=$2
+    [ "${#s}" -gt "$w" ] && s="${s:0:$((w - 1))}…"
+    printf '%s%*s' "$s" $((w - ${#s})) ''
+}
+
+tilde() { case $1 in "$HOME"*) echo "~${1#"$HOME"}" ;; *) echo "$1" ;; esac; }
+
+# describe NAME STATUS SHELL_PID TITLE STARTED ATTACHED_PIDS
+# sets: d_state (busy|idle|unknown) d_cmd d_cwd d_since d_where d_label
+describe() {
+    local name=$1 status=$2 pid=$3 title=$4 started=$5 pids=$6 dir="$RUN/$1" cpid pgid tpgid
+    d_state=unknown d_cmd="" d_cwd="" d_since=$started d_where=detached d_label=""
+    if [ -r "$dir/state" ]; then
+        d_state=$(kv "$dir/state" state); d_since=$(kv "$dir/state" since)
+        d_cwd=$(kv "$dir/state" cwd);     d_cmd=$(kv "$dir/state" cmd)
+    else
+        # No shell integration: look at the process table instead.
+        d_cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+        read -r pgid tpgid < <(ps -o pgid=,tpgid= -p "$pid" 2>/dev/null)
+        if [ -n "${tpgid:-}" ] && [ "$tpgid" != "$pgid" ] && [ "$tpgid" -gt 0 ]; then
+            d_state=busy; d_cmd=$(ps -o args= -p "$tpgid" 2>/dev/null)
+        elif [ "$(cat "/proc/$pid/comm" 2>/dev/null)" != pwsh ]; then
+            d_state=idle
+        fi
+        [ -n "$d_cmd" ] || [ "$d_state" = idle ] || d_cmd=$title
+    fi
+    [ -n "$d_since" ] || d_since=$started
+    [ -r "$dir/label" ] && d_label=$(head -n 1 "$dir/label")
+    if [ "$status" = Attached ]; then
+        d_where=elsewhere
+        cpid=$(kv "$dir/client" pid)
+        if [ -n "$cpid" ] && [[ ",$pids," == *",$cpid,"* ]]; then
+            if [ -n "$(kv "$dir/client" konsole_service)" ]; then d_where=desktop; else d_where=terminal; fi
+        elif peeking "$name"; then
+            d_where=detached        # only our own off-screen preview is attached
+        fi
+    fi
+}
+
+# True while a preview has NAME attached off-screen (see peek).
+peeking() {
+    local f="$RUN/$1/peeking"
+    [ -f "$f" ] && [ $(($(date +%s) - $(stat -c %Y "$f" 2>/dev/null || echo 0))) -lt 10 ]
+}
+
+sessions() {  # one line per session, fields separated by US
+    shpool list -j 2>/dev/null | jq -r --arg us "$US" '.sessions[]? |
+        [.name, .status, (.shell_pid | tostring), (.window_title // ""),
+         ((.started_at_unix_ms / 1000 | floor) | tostring),
+         ([.attachments[]?.pid | tostring] | join(","))] | join($us)'
+}
+
+rows() {  # NAME <tab> coloured display line, most interesting first
+    local now name status pid title started pids what icon colour
+    now=$(date +%s)
+    while IFS=$US read -r name status pid title started pids; do
+        describe "$name" "$status" "$pid" "$title" "$started" "$pids"
+        case $d_state in
+            busy) icon="▶" colour=$C_GREEN; what=${d_cmd:-running} ;;
+            idle) icon="·" colour=$C_DIM;   what="idle" ;;
+            *)    icon="?" colour=$C_YELLOW; what=${d_cmd:-unknown} ;;
+        esac
+        [ -n "$d_label" ] && what="[$d_label] $what"
+        [ "$name" = "${SHPOOL_SESSION_NAME:-}" ] && d_where="this one"
+        printf '%s\t%s\t%s\t%s%s %s%s  %s  %s%s  %s  %s%s\n' \
+            "$([ "$d_state" = busy ] && echo 0 || echo 1)" "$d_since" "$name" \
+            "$colour" "$icon" "$(pad "$what" 40)" "$C_RESET" \
+            "$(pad "$(tilde "$d_cwd")" 28)" \
+            "$C_CYAN" "$(pad "$(ago $((now - d_since)))" 4)" \
+            "$(pad "$d_where" 9)" "$C_DIM$name" "$C_RESET"
+    done < <(sessions) | sort -t $'\t' -k1,1n -k2,2nr | cut -f 3-
+    prune
+}
+
+# Forget notes about sessions that no longer exist. Fresh directories are left
+# alone: a pane that is just starting creates its notes before its session.
+prune() {
+    local json live d
+    json=$(shpool list -j 2>/dev/null) && [ -n "$json" ] || return
+    live=$(jq -r '.sessions[]?.name' <<<"$json")
+    while IFS= read -r d; do
+        grep -qxF -- "$(basename "$d")" <<<"$live" || rm -rf "${RUN:?}/$(basename "$d")"
+    done < <(find "$RUN" -mindepth 1 -maxdepth 1 -type d -mmin +1 2>/dev/null)
+}
+
+HEADER_COLS="  $(pad RUNNING 40)  $(pad DIRECTORY 28)  $(pad FOR 4)  $(pad OPEN 9)  SESSION"
+
+# Attach a detached session off-screen (in a private, invisible tmux) just long
+# enough to capture the screen shpool redraws, then detach again.
+peek() {
+    local name=$1 pid=$2 cache="$RUN/$1/peek" size rows cols sock i
+    mkdir -p "$RUN/$name"
+    if [ -f "$cache" ] && [ $(($(date +%s) - $(stat -c %Y "$cache"))) -lt "$PEEK_MAX_AGE" ]; then
+        cat "$cache"; return
+    fi
+    if ! command -v tmux >/dev/null; then
+        echo "(no preview of detached sessions: tmux is needed to render them)"; return
+    fi
+    if peeking "$name"; then        # another preview is capturing it right now
+        for i in 1 2 3 4 5 6 7 8 9 10; do peeking "$name" || break; sleep 0.2; done
+        cat "$cache" 2>/dev/null; return
+    fi
+    : >"$RUN/$name/peeking"
+    size=$(stty -F "/proc/$pid/fd/0" size 2>/dev/null) || size="40 120"
+    rows=${size% *} cols=${size#* }
+    sock="shpool-pick-$$"
+    # shellcheck disable=SC2064
+    trap "tmux -L $sock kill-server 2>/dev/null; rm -f '$RUN/$name/peeking'" EXIT
+    trap 'exit 0' TERM INT HUP
+    # `timeout` makes sure the hidden attach can never outlive this preview.
+    tmux -L "$sock" -f /dev/null new-session -d -x "$cols" -y "$rows" \
+        "timeout 8 shpool attach $(printf '%q' "$name")" \; set -g status off 2>/dev/null || {
+        rm -f "$RUN/$name/peeking"
+        echo "(preview failed: could not start the off-screen terminal)"; return; }
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        [ "$(shpool list -j 2>/dev/null | jq -r --arg n "$name" '.sessions[]? | select(.name == $n) | .status')" = Attached ] && break
+        sleep 0.1
+    done
+    sleep 0.4
+    tmux -L "$sock" capture-pane -p -e >"$cache.tmp" 2>/dev/null
+    shpool detach "$name" >/dev/null 2>&1
+    tmux -L "$sock" kill-server 2>/dev/null
+    for i in 1 2 3 4 5; do      # wait until shpool has let go before saying so
+        [ "$(shpool list -j 2>/dev/null | jq -r --arg n "$name" '.sessions[]? | select(.name == $n) | .status')" = Attached ] || break
+        sleep 0.1
+    done
+    rm -f "$RUN/$name/peeking"
+    trap - EXIT
+    mv -f "$cache.tmp" "$cache" 2>/dev/null && cat "$cache"
+}
+
+preview() {
+    local name=$1 line status pid title started pids now lines svc ses text qdbus
+    line=$(sessions | grep -F -- "$name$US" | head -n 1)
+    if [ -z "$line" ]; then echo "This session has ended."; return; fi
+    IFS=$US read -r name status pid title started pids <<<"$line"
+    describe "$name" "$status" "$pid" "$title" "$started" "$pids"
+    now=$(date +%s)
+
+    printf '%s%s%s' "$C_BOLD" "${d_label:-$name}" "$C_RESET"
+    [ -n "$d_label" ] && printf '  %s%s%s' "$C_DIM" "$name" "$C_RESET"
+    printf '   started %s ago\n' "$(ago $((now - started)))"
+    case $d_state in
+        busy) printf '%s▶ %s%s   for %s\n' "$C_GREEN" "${d_cmd:-running}" "$C_RESET" "$(ago $((now - d_since)))" ;;
+        idle) printf '%s· at a prompt%s   for %s\n' "$C_DIM" "$C_RESET" "$(ago $((now - d_since)))" ;;
+        *)    printf '%s? %s%s\n' "$C_YELLOW" "${d_cmd:-no shell integration, state unknown}" "$C_RESET" ;;
+    esac
+    printf '%s\n' "$(tilde "$d_cwd")"
+    printf '%s%s%s\n' "$C_DIM" "$(printf '─%.0s' $(seq "${FZF_PREVIEW_COLUMNS:-60}"))" "$C_RESET"
+
+    lines=$((${FZF_PREVIEW_LINES:-40} - 4))
+    [ "$lines" -lt 5 ] && lines=5
+    case $d_where in
+        desktop)
+            svc=$(kv "$RUN/$name/client" konsole_service); ses=$(kv "$RUN/$name/client" konsole_session)
+            qdbus=$(command -v qdbus6 || command -v qdbus-qt6 || command -v qdbus)
+            if [ -z "$qdbus" ]; then
+                echo "(open in Konsole on the desktop; install qdbus to preview it)"
+            elif text=$(timeout 3 "$qdbus" "$svc" "$ses" org.kde.konsole.Session.getAllDisplayedText true 2>/dev/null); then
+                printf '%s\n' "$text" | tail -n "$lines"
+            else
+                echo "(open in Konsole on the desktop, but Konsole did not answer)"
+            fi ;;
+        detached)
+            if [ "$name" = "${SHPOOL_SESSION_NAME:-}" ]; then echo "(this is the session you are in)"; return; fi
+            peek "$name" "$pid" | sed -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}' | tail -n "$lines" ;;
+        *)
+            echo "(open in another terminal — no preview until you take it over)" ;;
+    esac
+}
+
+confirm() { local a; read -rp "$1 [y/N] " a; [[ $a == [yY]* ]]; }
+
+pick() {
+    local out key name rc line status pid title started pids sock events help
+    local -a live=()
+    for key in shpool jq fzf; do
+        command -v "$key" >/dev/null || { echo "shpool-pick: $key is not installed" >&2; exit 1; }
+    done
+    mkdir -p "$RUN"
+    sock="$RUN/.pick-$$.sock"
+    # Live refresh and keeping the cursor on the same session need a recent fzf
+    # (and curl); without them the list still works, refreshed with ctrl-r.
+    help=$(fzf --help 2>&1)
+    if command -v curl >/dev/null && grep -q 'SOCKET_PATH' <<<"$help"; then live+=(--listen="$sock"); fi
+    if grep -q -- '--id-nth' <<<"$help"; then live+=(--track --id-nth=1); fi
+    while :; do
+        events=""
+        if [[ " ${live[*]} " == *" --listen="* ]]; then
+            # Reload the list whenever shpool reports a change.
+            shpool events 2>/dev/null > >(while read -r _; do
+                while read -r -t 0.3 _; do :; done
+                curl -s -m 2 --unix-socket "$sock" -X POST http://fzf -d "reload($SELF --rows)" >/dev/null 2>&1
+            done) &
+            events=$!
+        fi
+        out=$(rows | fzf --ansi --no-sort --layout=reverse --delimiter=$'\t' --with-nth=2 \
+            "${live[@]}" \
+            --prompt='session> ' --info=inline-right \
+            --header="$HEADER_COLS"$'\n''  enter attach · ctrl-x kill · ctrl-t label · ctrl-o new · ctrl-r refresh · esc quit      (detach: ctrl-space ctrl-q)' \
+            --expect=ctrl-x,ctrl-t,ctrl-o \
+            --bind "ctrl-r:reload($SELF --rows)+refresh-preview" \
+            --preview "$SELF --preview {1}" \
+            --preview-window='right,55%,border-left,<120(down,60%,border-top)')
+        rc=$?
+        [ -n "$events" ] && kill "$events" 2>/dev/null
+        rm -f "$sock"
+        [ "$rc" = 130 ] && break
+        key=$(sed -n 1p <<<"$out")
+        name=$(sed -n 2p <<<"$out" | cut -f 1)
+        case $key in
+            ctrl-o)
+                "$(dirname "$SELF")/shpool-pane" ;;
+            ctrl-x)
+                [ -n "$name" ] || continue
+                line=$(sessions | grep -F -- "$name$US" | head -n 1)
+                [ -n "$line" ] || continue
+                IFS=$US read -r name status pid title started pids <<<"$line"
+                describe "$name" "$status" "$pid" "$title" "$started" "$pids"
+                if [ "$d_state" = idle ] && [ "$d_where" = detached ] ||
+                    confirm "Kill $name (${d_cmd:-$d_state}, $d_where)?"; then
+                    shpool kill "$name" >/dev/null 2>&1
+                    rm -rf "${RUN:?}/$name"
+                fi ;;
+            ctrl-t)
+                [ -n "$name" ] || continue
+                mkdir -p "$RUN/$name"
+                read -rp "Label for $name (empty to clear): " line
+                if [ -n "$line" ]; then printf '%s\n' "$line" >"$RUN/$name/label"; else rm -f "$RUN/$name/label"; fi ;;
+            *)
+                [ -n "$name" ] || { [ "$rc" = 0 ] || break; continue; }
+                if [ "$name" = "${SHPOOL_SESSION_NAME:-}" ]; then
+                    echo "You are already in $name."; sleep 1; continue
+                fi
+                rm -f "$RUN/$name/peek"
+                shpool attach -f "$name"
+                sleep 0.5 ;;    # let the pane it was taken from attach again
+        esac
+    done
+}
+
+case ${1:-} in
+    --rows) rows ;;
+    --preview) preview "$2" ;;
+    --list) echo "$HEADER_COLS"; rows | cut -f 2 ;;
+    -h|--help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
+    *) pick ;;
+esac
