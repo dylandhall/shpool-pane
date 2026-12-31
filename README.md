@@ -27,8 +27,7 @@ bash and zsh. `shpool-pane` should work as the command of any terminal emulator;
 the only Konsole-specific part is the preview of sessions that are still open
 on the desktop.
 
-<img width="1593" height="1302" alt="image" src="https://github.com/user-attachments/assets/c9e2e024-ed0b-48ac-923e-e8d814b7f03c" />
-
+<img width="1590" height="1302" alt="image" src="https://github.com/user-attachments/assets/45361dc3-9ff9-4480-9943-2fde4954247c" />
 
 ## What it does
 
