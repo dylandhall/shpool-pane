@@ -144,6 +144,9 @@ login shell, so `~/.local/bin` is usually not on its `PATH`.
 Inside a session, shpool's detach key (`ctrl-space ctrl-q` by default) returns
 you to the picker. Typing filters the list.
 
+Attaching or starting a session first empties the terminal, scrollback
+included, so what you scroll back through belongs to that session only.
+
 `shpool-pick --list` prints the table once, for scripts.
 
 Sessions are never nested. Run `shpool-pick` from a terminal that is not

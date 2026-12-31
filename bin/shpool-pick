@@ -230,6 +230,10 @@ inside_session() {
     [ -n "$mine" ] && [ "$mine" != "?" ] && [ "$mine" = "$theirs" ]
 }
 
+# Empty the terminal, scrollback included, before a session is shown in it, so
+# output of the previous session (or of this machine) is not mixed into it.
+clear_terminal() { printf '\033[H\033[2J\033[3J'; }
+
 confirm() { local a; read -rp "$1 [y/N] " a; [[ $a == [yY]* ]]; }
 
 pick() {
@@ -279,7 +283,9 @@ pick() {
         name=$(sed -n 2p <<<"$out" | cut -f 1)
         case $key in
             ctrl-o)
-                inside_session || "$(dirname "$SELF")/shpool-pane" ;;
+                inside_session && continue
+                clear_terminal
+                "$(dirname "$SELF")/shpool-pane" ;;
             ctrl-x)
                 [ -n "$name" ] || continue
                 line=$(sessions | grep -F -- "$name$US" | head -n 1)
@@ -300,6 +306,7 @@ pick() {
                 [ -n "$name" ] || { [ "$rc" = 0 ] || break; continue; }
                 inside_session && continue
                 rm -f "$RUN/$name/peek"
+                clear_terminal
                 shpool attach -f "$name"
                 sleep 0.5 ;;    # let the pane it was taken from attach again
         esac
