@@ -3,7 +3,7 @@
 # Loaded by shpool-pane into the pwsh it starts inside a shpool session
 # (after your profile). It records whether the shell is sitting at a prompt or
 # running something, so that:
-#   - closing a Konsole window can tell an empty shell from a busy one, and
+#   - closing a window can tell an empty shell from a busy one, and
 #   - shpool-pick can show what each session is doing.
 #
 # State goes to $XDG_RUNTIME_DIR/shpool-pane/<session>/state as key=value lines.
@@ -29,13 +29,16 @@ function global:__ShpoolPaneMark {
         $file = [IO.Path]::Combine($global:__ShpoolPane.Dir, 'state')
         [IO.File]::WriteAllText("$file.tmp", "state=$State`nsince=$now`ncwd=$cwd`ncmd=$cmd`n")
         [IO.File]::Move("$file.tmp", $file, $true)
+        # Terminal title: the running command, or just the directory at a
+        # prompt. shpool records the title too. A prompt theme that sets its
+        # own title still wins, because it is printed afterwards.
+        $short = $cwd
+        if ($HOME -and $short.StartsWith($HOME)) { $short = '~' + $short.Substring($HOME.Length) }
         if ($State -eq 'busy' -and $cmd) {
-            # While a command runs, put it in the terminal title; shpool records
-            # the title too. The prompt theme sets the title again afterwards.
-            $short = $cwd
-            if ($HOME -and $short.StartsWith($HOME)) { $short = '~' + $short.Substring($HOME.Length) }
             $title = if ($cmd.Length -gt 60) { $cmd.Substring(0, 60) + '…' } else { $cmd }
             $Host.UI.RawUI.WindowTitle = "$title — $short"
+        } else {
+            $Host.UI.RawUI.WindowTitle = $short
         }
     } catch { }
 }

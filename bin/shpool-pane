@@ -15,6 +15,8 @@
 #
 # The shell is, in order: --shell, $SHPOOL_PANE_SHELL, the same variable set in
 # ~/.config/shpool-pane/config, or shpool's default (your login shell).
+# Shell integration (prompt/busy tracking) is loaded for PowerShell, and for
+# bash and zsh when they are the login shell.
 #
 # Internal:  shpool-pane --reap SESSION_NAME CLIENT_PID
 
@@ -130,19 +132,49 @@ if ! command -v shpool >/dev/null || ! command -v jq >/dev/null; then
     plain_shell
 fi
 
-# PowerShell gets its shell integration loaded after the profile.
-attach_cmd=$shell_cmd
-case $(basename "${shell_cmd%% *}") in
-    pwsh|pwsh-preview)
-        for integration in \
-            "$(dirname "$SELF")/../share/shpool-pane/integration.ps1" \
-            "${XDG_DATA_HOME:-$HOME/.local/share}/shpool-pane/integration.ps1"; do
-            if [ -r "$integration" ]; then
-                attach_cmd="$shell_cmd -NoExit -File $(readlink -f "$integration")"
-                break
-            fi
-        done ;;
-esac
+# share_file NAME: path of a file shipped next to this script, or nothing.
+share_file() {
+    local f
+    for f in "$(dirname "$SELF")/../share/shpool-pane/$1" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/shpool-pane/$1"; do
+        if [ -r "$f" ]; then readlink -f "$f"; return 0; fi
+    done
+    return 1
+}
+
+login_shell=$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f7)
+login_shell=${login_shell:-${SHELL:-/bin/sh}}
+
+# Asking for the login shell by name is the same as asking for nothing: let
+# shpool start it its own way (as a login shell, with a start command).
+if [ -n "$shell_cmd" ] && [[ $shell_cmd != *" "* ]] &&
+    [ "$(readlink -f "$(command -v "$shell_cmd" 2>/dev/null)" 2>/dev/null)" = "$(readlink -f "$login_shell")" ]; then
+    shell_cmd=""
+fi
+
+# Shell integration.
+# - PowerShell: passed on the command line, loaded after the profile.
+# - bash, zsh as the login shell: sourced through shpool's start command.
+#   shpool ignores the start command when a custom command is given, so with
+#   --shell bash/zsh the integration has to be sourced from the rc file.
+attach_args=(-f -d .)
+if [ -n "$shell_cmd" ]; then
+    case $(basename "${shell_cmd%% *}") in
+        pwsh | pwsh-preview)
+            integration=$(share_file integration.ps1) &&
+                shell_cmd="$shell_cmd -NoExit -File $integration" ;;
+    esac
+    attach_args+=(-c "$shell_cmd")
+else
+    case $(basename "$login_shell") in
+        bash | zsh)
+            # No quotes or braces: the start command is typed into the shell,
+            # and shpool expands {name} in it.
+            integration=$(share_file "integration.$(basename "$login_shell")") &&
+                [[ $integration != *[\ \'\"{}\$\\]* ]] &&
+                attach_args+=(-s "source $integration") ;;
+    esac
+fi
 
 name=${1:-pane_$(date +%d_%H_%M)_$(tr -dc 'a-z0-9' </dev/urandom | head -c 3)}
 child=""
@@ -191,11 +223,7 @@ first=1
 while :; do
     started=$SECONDS
     # Background + wait, so the HUP trap runs the moment the window closes.
-    if [ -n "$attach_cmd" ]; then
-        shpool attach -f -d . -c "$attach_cmd" "$name" <&0 &
-    else
-        shpool attach -f -d . "$name" <&0 &
-    fi
+    shpool attach "${attach_args[@]}" "$name" <&0 &
     child=$!
     mkdir -p "$RUN/$name"
     {

@@ -22,8 +22,8 @@ session>
 · idle                                      ~/notes                       40s   desktop    pane_31_11_08_tdr
 ```
 
-Written for and tested with Konsole on KDE Plasma (Wayland), with PowerShell
-and bash. `shpool-pane` should work as the command of any terminal emulator;
+Written for and tested with Konsole on KDE Plasma (Wayland), with PowerShell,
+bash and zsh. `shpool-pane` should work as the command of any terminal emulator;
 the only Konsole-specific part is the preview of sessions that are still open
 on the desktop.
 
@@ -55,11 +55,13 @@ Needed:
 
 Optional:
 
-- `tmux`, to preview **detached** sessions. It is only used off-screen to
-  render a captured screen; you never see or drive it.
+- `tmux`, to preview **detached** sessions. Nothing runs inside tmux and you
+  never see it; it is borrowed for half a second as an invisible terminal
+  (see [Previews](#previews)). Everything else works without it.
 - `qdbus6` (or `qdbus-qt6`, `qdbus`), to preview sessions open in **Konsole**
 - `curl` and an fzf with Unix-socket `--listen`, for the live-updating list
-- PowerShell 7 with PSReadLine, if `pwsh` is your shell (see [Shells](#shells))
+- bash 4.4+, zsh, or PowerShell 7 with PSReadLine, for shell integration
+  (see [Shells](#shells)). Other shells work without it.
 
 ## Install
 
@@ -69,8 +71,8 @@ cd shpool-pane
 ./install.sh
 ```
 
-This copies the two scripts to `~/.local/bin` and the PowerShell integration
-to `~/.local/share/shpool-pane`. It installs no packages and edits no
+This copies the two scripts to `~/.local/bin` and the shell integration
+scripts to `~/.local/share/shpool-pane`. It installs no packages and edits no
 configuration. `./install.sh --uninstall` removes them; `PREFIX=/usr/local`
 installs somewhere else.
 
@@ -147,18 +149,35 @@ can read the result. Kill it from the picker, or open it and close the window.
 
 ## Shells
 
-How well "is this shell idle?" can be answered depends on the shell.
+To know whether a shell is idle, `shpool-pane` loads a small integration
+script into it. The script records `idle` or `busy`, the command line and the
+directory at every prompt and before every command, and sets the terminal
+title to the running command. A prompt that sets its own title keeps doing so.
+Your rc files and profile are not modified.
 
-- **PowerShell** runs many commands inside its own process, so the process
-  table cannot tell a busy shell from an idle one. `shpool-pane` therefore
-  loads a small integration script after your profile. It wraps `prompt` and
-  `PSConsoleHostReadLine` to record `idle` or `busy`, the command line and the
-  directory, and puts the running command in the terminal title. Your profile
-  is not modified.
-- **Other shells** have no integration. A shell with no child processes
-  counts as idle, which is right except for long loops made only of shell
-  builtins. The picker shows the foreground process and directory from the
-  process table. Tested with bash; zsh and fish should behave the same.
+| Shell | Integration is loaded |
+| --- | --- |
+| bash 4.4+, zsh | automatically when it is your login shell; otherwise add one line to your rc file |
+| PowerShell 7 | automatically, after your profile |
+| others | not available |
+
+The one line, for a bash or zsh that is not your login shell (set with
+`SHPOOL_PANE_SHELL`), goes in `~/.bashrc` or `~/.zshrc`. It does nothing
+outside a shpool session:
+
+```sh
+source ~/.local/share/shpool-pane/integration.bash   # or integration.zsh
+```
+
+Without integration, a shell with no child processes counts as idle. That is
+wrong for commands the shell runs inside its own process: `read`, `wait`, a
+loop of builtins, and most PowerShell commands. For that reason a PowerShell
+without integration is never treated as idle. The picker then shows the
+foreground process and directory from the process table.
+
+In bash the command text comes from the history, so it can be out of date
+when history is off or the command is hidden by `HISTCONTROL`. Idle and busy
+are still right.
 
 ## Previews
 
@@ -168,11 +187,18 @@ How well "is this shell idle?" can be answered depends on the shell.
 | detached | the screen shpool redraws on attach, in colour | see below |
 | open in another terminal | none | shpool allows one client per session |
 
-shpool has no way to look at a session without attaching
-([shpool#363]). For a detached session the picker attaches off-screen for a
-moment, inside a private tmux server sized like the session, captures the
-screen and detaches. Full-screen programs redraw once when this happens. A
-capture is reused for 20 seconds.
+shpool has no way to look at a session without attaching ([shpool#363]), and
+attaching needs a terminal on the other end: shpool resizes the session to
+it, the programs inside redraw, and some of them ask the terminal questions
+and wait for the answer. So for a detached session the picker starts a
+private tmux server with no client and no configuration, sized like the
+session, runs `shpool attach` in it, takes the rendered screen with
+`tmux capture-pane`, detaches, and stops the server. tmux is used for exactly
+that: it is a terminal that can run without a window and hand back what is on
+its screen. Your sessions never run inside it.
+
+Full-screen programs redraw once when this happens. A capture is reused for
+20 seconds. If shpool gains a way to read a session's screen, tmux goes away.
 
 ## How it works
 

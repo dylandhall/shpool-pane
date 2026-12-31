@@ -14,14 +14,19 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 if [ "${1:-}" = --uninstall ]; then
     rm -f "$prefix/bin/shpool-pane" "$prefix/bin/shpool-pick"
-    rm -rf "$prefix/share/shpool-pane"
+    for f in integration.ps1 integration.bash integration.zsh; do
+        rm -f "$prefix/share/shpool-pane/$f"
+    done
+    rmdir "$prefix/share/shpool-pane" 2>/dev/null || true
     echo "Removed shpool-pane and shpool-pick from $prefix."
     exit 0
 fi
 
 install -Dm755 "$here/bin/shpool-pane" "$prefix/bin/shpool-pane"
 install -Dm755 "$here/bin/shpool-pick" "$prefix/bin/shpool-pick"
-install -Dm644 "$here/share/shpool-pane/integration.ps1" "$prefix/share/shpool-pane/integration.ps1"
+for f in integration.ps1 integration.bash integration.zsh; do
+    install -Dm644 "$here/share/shpool-pane/$f" "$prefix/share/shpool-pane/$f"
+done
 echo "Installed to $prefix/bin and $prefix/share/shpool-pane."
 
 missing=""
